@@ -28,8 +28,29 @@
  * call its own fresh object, so the mutation is harmless. The base configs
  * below are module-private and deliberately NOT exported.
  */
-import { corsHeaders, handleInvoke, handleMeta, handleRender } from "@decocms/blocks-admin";
 import { withTracing } from "@decocms/blocks/middleware/observability";
+
+// The admin protocol handlers are SERVER-ONLY. Importing @decocms/blocks-admin
+// at module scope would drag the whole admin graph (admin protocol, preview
+// shell, invoke handlers, ~28 KB) into the CLIENT bundle: this module is
+// reached from the root barrel that every site imports `createDecoRouter` and
+// the `deco*RouteConfig` factories from, and — living inside node_modules — it
+// is not processed by TanStack Start's server-code stripper, so a static import
+// survives client-side tree-shaking.
+//
+// The `import.meta.env.SSR` guard is the key: Vite constant-folds it to `false`
+// in the CLIENT build, making the `import()` below statically unreachable, so
+// Rollup dead-code-eliminates it and blocks-admin never ships to the browser —
+// not even as an unused lazy chunk. In the SSR build the guard is `true`, the
+// module resolves once, and it is cached for the process lifetime.
+type AdminModule = typeof import("@decocms/blocks-admin");
+let adminModPromise: Promise<AdminModule> | undefined;
+const loadAdmin = (): Promise<AdminModule> => {
+  if (!import.meta.env.SSR) {
+    throw new Error("Deco admin protocol handlers are server-only");
+  }
+  return (adminModPromise ??= import("@decocms/blocks-admin"));
+};
 
 function invokeAttrs(request: Request): Record<string, string | boolean> {
   const url = new URL(request.url);
@@ -51,6 +72,7 @@ type HandlerFn = (ctx: { request: Request }) => Promise<Response> | Response;
 function withCors(handler: HandlerFn): HandlerFn {
   return async (ctx) => {
     const response = await handler(ctx);
+    const { corsHeaders } = await loadAdmin();
     const headers = new Headers(response.headers);
     for (const [k, v] of Object.entries(corsHeaders(ctx.request))) {
       headers.set(k, v);
@@ -62,7 +84,8 @@ function withCors(handler: HandlerFn): HandlerFn {
   };
 }
 
-function optionsHandler(ctx: { request: Request }): Response {
+async function optionsHandler(ctx: { request: Request }): Promise<Response> {
+  const { corsHeaders } = await loadAdmin();
   return new Response(null, {
     status: 204,
     headers: corsHeaders(ctx.request),
@@ -81,7 +104,10 @@ const decoMetaRoute = {
   server: {
     handlers: {
       GET: withCors(({ request }) =>
-        withTracing("deco.admin.meta", async () => handleMeta(request)),
+        withTracing("deco.admin.meta", async () => {
+          const { handleMeta } = await loadAdmin();
+          return handleMeta(request);
+        }),
       ),
       OPTIONS: optionsHandler,
     },
@@ -95,14 +121,20 @@ const decoRenderRoute = {
       GET: withCors(({ request }) =>
         withTracing(
           "deco.admin.render",
-          () => Promise.resolve(handleRender(request)),
+          async () => {
+            const { handleRender } = await loadAdmin();
+            return handleRender(request);
+          },
           renderAttrs(request),
         ),
       ),
       POST: withCors(({ request }) =>
         withTracing(
           "deco.admin.render",
-          () => Promise.resolve(handleRender(request)),
+          async () => {
+            const { handleRender } = await loadAdmin();
+            return handleRender(request);
+          },
           renderAttrs(request),
         ),
       ),
@@ -116,10 +148,24 @@ const decoInvokeRoute = {
   server: {
     handlers: {
       GET: withCors(({ request }) =>
-        withTracing("deco.admin.invoke", () => handleInvoke(request), invokeAttrs(request)),
+        withTracing(
+          "deco.admin.invoke",
+          async () => {
+            const { handleInvoke } = await loadAdmin();
+            return handleInvoke(request);
+          },
+          invokeAttrs(request),
+        ),
       ),
       POST: withCors(({ request }) =>
-        withTracing("deco.admin.invoke", () => handleInvoke(request), invokeAttrs(request)),
+        withTracing(
+          "deco.admin.invoke",
+          async () => {
+            const { handleInvoke } = await loadAdmin();
+            return handleInvoke(request);
+          },
+          invokeAttrs(request),
+        ),
       ),
       OPTIONS: optionsHandler,
     },
