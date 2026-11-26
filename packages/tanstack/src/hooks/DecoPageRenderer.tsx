@@ -17,6 +17,7 @@ import {
   getSectionOptions,
   getSectionRegistry,
   getSyncComponent,
+  preloadSectionComponents,
   preloadSectionModule,
   setResolvedComponent,
 } from "@decocms/blocks/cms/client";
@@ -45,6 +46,43 @@ function syncThenable(mod: {
   (t as any).status = "fulfilled";
   (t as any).value = mod;
   return t;
+}
+
+/**
+ * The component to put inside a section's Suspense boundary. The
+ * boundary is always there, so the tree has the same shape on the server and
+ * on a client that has not loaded the module yet; only the child differs. A
+ * loaded module renders directly (React.lazy suspends even on a pre-resolved
+ * promise); a missing one is lazy, and hydration keeps the server HTML of its
+ * boundary until the chunk arrives.
+ */
+function getSectionComponent(key: string) {
+  return getSyncComponent(key) ?? getResolvedComponent(key) ?? getLazyComponent(key);
+}
+
+const lazySkeletons = new Map<string, ComponentType<any>>();
+
+/**
+ * A section's LoadingFallback in its own Suspense boundary, so the tree
+ * is the same whether or not this bundle has it yet. The server always has it
+ * and renders it inside; a client that only knows it exists
+ * (`hasLoadingFallback`) loads it lazily, and hydration keeps the server's
+ * skeleton until it arrives. Undefined when the section has none.
+ */
+function sectionSkeleton(key: string, props: Record<string, unknown> | undefined) {
+  const options = getSectionOptions(key);
+  let Skeleton = options?.loadingFallback;
+  if (!Skeleton && options?.hasLoadingFallback) {
+    Skeleton = lazySkeletons.get(key);
+    if (!Skeleton) {
+      Skeleton = lazy(async () => ({
+        default: (await preloadSectionModule(key))?.loadingFallback ?? (() => null),
+      }));
+      lazySkeletons.set(key, Skeleton);
+    }
+  }
+  if (!Skeleton) return undefined;
+  return <Suspense fallback={null}>{createElement(Skeleton, props ?? {})}</Suspense>;
 }
 
 function getLazyComponent(key: string) {
@@ -119,13 +157,6 @@ function getCachedDeferredSection(stableKey: string): ResolvedSection | null {
   return entry.section;
 }
 
-
-const DEFERRED_FADE_CSS = `@keyframes decoFadeIn{from{opacity:0}to{opacity:1}}`;
-
-function FadeInStyle() {
-  return <style dangerouslySetInnerHTML={{ __html: DEFERRED_FADE_CSS }} />;
-}
-
 function DevMissingFallbackWarning({ component }: { component: string }) {
   if (!isDev) return null;
   return (
@@ -181,20 +212,13 @@ export function SectionRenderer({ section }: { section: Section | null | undefin
   // Sync path: render directly if available — avoids React.lazy SSR streaming issue
   const options = getSectionOptions(section.Component);
   const isClientOnly = options?.clientOnly === true;
-  const SyncComp = getSyncComponent(section.Component);
-  if (SyncComp && !isClientOnly) {
-    return createElement(SyncComp, section.props ?? {});
-  }
-
-  const Lazy = getLazyComponent(section.Component);
+  const Lazy = getSectionComponent(section.Component);
   if (!Lazy) {
     console.warn(`[SectionRenderer] No component registered for: ${section.Component}`);
     return null;
   }
 
-  const fallback = options?.loadingFallback
-    ? createElement(options.loadingFallback, section.props ?? {})
-    : <NestedSectionFallback />;
+  const fallback = sectionSkeleton(section.Component, section.props) ?? <NestedSectionFallback />;
 
   if (isClientOnly) {
     return (
@@ -319,11 +343,13 @@ function DeferredSectionWrapper({
     });
   }, [deferred.component, optionsReady]);
 
-  const hasCustomFallback = !!loadedOptions?.loadingFallback;
+  const customSkeleton = optionsReady
+    ? sectionSkeleton(deferred.component, skeletonProps(deferred))
+    : undefined;
   const skeleton = !optionsReady
     ? null
-    : hasCustomFallback
-      ? createElement(loadedOptions!.loadingFallback!, skeletonProps(deferred))
+    : customSkeleton
+      ? customSkeleton
       : (loadingFallback ??
         (isDev ? (
           <DevMissingFallbackWarning component={deferred.component} />
@@ -346,7 +372,12 @@ function DeferredSectionWrapper({
         pageUrl,
         index: deferred.index,
       })
-        .then((result) => {
+        .then(async (result) => {
+          // Load the section's code before swapping it in, so the
+          // skeleton is replaced by the section itself, not by a Suspense
+          // fallback (a second copy of the skeleton) that the section
+          // then replaces once its chunk arrives.
+          if (result) await preloadSectionComponents([result.component]);
           if (result) deferredSectionCache.set(key, { section: result, ts: Date.now() });
           setSection(result);
         })
@@ -434,29 +465,13 @@ function DeferredSectionWrapper({
     // which then triggers a hydration mismatch (minified error #418).
     // See also the matching bifurcation in the main render path and the
     // Await-resolved path elsewhere in this file.
-    const SyncComp = getSyncComponent(section.component);
-    if (SyncComp) {
-      return (
-        <section
-          id={sectionId}
-          data-manifest-key={section.key}
-          style={{ animation: "decoFadeIn 0.3s ease-out" }}
-        >
-          <SectionErrorBoundary sectionKey={section.key} fallback={errorFallback}>
-            {createElement(SyncComp, section.props)}
-          </SectionErrorBoundary>
-        </section>
-      );
-    }
-
-    const LazyComponent = getLazyComponent(section.component);
+    const LazyComponent = getSectionComponent(section.component);
     if (!LazyComponent) return null;
 
     return (
       <section
         id={sectionId}
         data-manifest-key={section.key}
-        style={{ animation: "decoFadeIn 0.3s ease-out" }}
       >
         <SectionErrorBoundary sectionKey={section.key} fallback={errorFallback}>
           <Suspense fallback={skeleton}>
@@ -515,10 +530,8 @@ function DeferredSectionSkeleton({
   deferred: DeferredSection;
   fallback?: ReactNode;
 }) {
-  const options = getSectionOptions(deferred.component);
-  if (options?.loadingFallback) {
-    return createElement(options.loadingFallback, skeletonProps(deferred));
-  }
+  const custom = sectionSkeleton(deferred.component, skeletonProps(deferred));
+  if (custom) return custom;
   if (fallback) return <>{fallback}</>;
   if (isDev) return <DevMissingFallbackWarning component={deferred.component} />;
   return <DefaultSectionFallback />;
@@ -562,7 +575,6 @@ function mergeSections(resolved: ResolvedSection[], deferred: DeferredSection[])
 // ---------------------------------------------------------------------------
 // DecoPageRenderer — renders top-level resolved sections from a CMS page
 // ---------------------------------------------------------------------------
-
 
 interface Props {
   sections: ResolvedSection[];
@@ -620,7 +632,6 @@ export function DecoPageRenderer({
   loadDeferredSectionFn,
 }: Props) {
   const items = mergeSections(sections ?? [], deferredSections ?? []);
-  const hasDeferred = deferredSections && deferredSections.length > 0;
 
   // Seed DeviceProvider with the server-resolved `device` from the page loader
   // (serialized into the hydration payload). Both the SSR render and client
@@ -632,7 +643,6 @@ export function DecoPageRenderer({
   // resolution.
   return (
     <DeviceProvider value={device}>
-      {hasDeferred && <FadeInStyle />}
       {items.map((item, index) => {
         if (item.type === "deferred") {
           const promiseKey = `d_${item.deferred.index}`;
@@ -661,7 +671,6 @@ export function DecoPageRenderer({
                       if (!resolved) return null;
                       const resolvedOptions = getSectionOptions(resolved.component);
                       const isClientOnly = resolvedOptions?.clientOnly === true;
-                      const SyncComp = getSyncComponent(resolved.component);
                       const sectionId = resolved.key
                         .replace(/\//g, "-")
                         .replace(/\.tsx$/, "")
@@ -669,16 +678,11 @@ export function DecoPageRenderer({
 
                       let inner: ReactNode;
 
-                      if (SyncComp && !isClientOnly) {
-                        // Sync path: direct render, no lazy/Suspense.
-                        inner = createElement(SyncComp, resolved.props);
-                      } else {
-                        const LazyComponent = getLazyComponent(resolved.component);
+                      {
+                        const LazyComponent = getSectionComponent(resolved.component);
                         if (!LazyComponent) return null;
 
-                        const fallbackEl = resolvedOptions?.loadingFallback
-                          ? createElement(resolvedOptions.loadingFallback, resolved.props)
-                          : null;
+                        const fallbackEl = sectionSkeleton(resolved.component, resolved.props) ?? null;
 
                         inner = isClientOnly ? (
                           <ClientOnly fallback={fallbackEl}>
@@ -697,7 +701,6 @@ export function DecoPageRenderer({
                         <section
                           id={sectionId}
                           data-manifest-key={resolved.key}
-                          style={{ animation: "decoFadeIn 0.3s ease-out" }}
                         >
                           {inner}
                         </section>
@@ -739,22 +742,13 @@ export function DecoPageRenderer({
           .replace(/^site-sections-/, "");
 
         const isClientOnly = options?.clientOnly === true;
-        const SyncComponent = getSyncComponent(section.component);
-
         let content: ReactNode;
 
-        if (SyncComponent && !isClientOnly) {
-          // Sync path: render directly — no Suspense, no lazy.
-          // React SSR streaming ignores syncThenable's pre-fulfilled status
-          // and creates empty <template> placeholders. Direct createElement avoids this.
-          content = createElement(SyncComponent, section.props);
-        } else {
-          const LazyComponent = getLazyComponent(section.component);
+        {
+          const LazyComponent = getSectionComponent(section.component);
           if (!LazyComponent) return null;
 
-          const fallbackEl = options?.loadingFallback
-            ? createElement(options.loadingFallback, section.props)
-            : null;
+          const fallbackEl = sectionSkeleton(section.component, section.props) ?? null;
 
           content = isClientOnly ? (
             <ClientOnly fallback={fallbackEl}>

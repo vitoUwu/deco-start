@@ -6,7 +6,12 @@
  * registerSectionsSync, setAsyncRenderingConfig, registerCacheableSections,
  * registerLayoutSections, registerSeoSections, and registerSection.
  */
-import { registerSection, registerSectionsSync, setSectionRenderJson } from "./registry";
+import {
+  getSectionOptions,
+  registerSection,
+  registerSectionsSync,
+  setSectionRenderJson,
+} from "./registry";
 import type { RenderJson } from "./renderJson";
 import {
   type AsyncRenderingConfig,
@@ -87,6 +92,17 @@ export function applySectionConventions(input: ApplySectionConventionsInput): vo
       if (globKey) {
         registerSection(key, sectionGlob[globKey] as any, {
           loadingFallback: loadingFallbacks[key],
+        });
+      }
+    } else if (entry.hasLoadingFallback && sectionGlob) {
+      // This bundle (the client's) leaves the fallback out; the renderer
+      // loads it lazily inside its own Suspense boundary, which keeps the
+      // server's skeleton HTML through hydration.
+      const globKey = sectionGlobKey(key, sectionGlob);
+      if (globKey) {
+        registerSection(key, sectionGlob[globKey] as any, {
+          ...getSectionOptions(key),
+          hasLoadingFallback: true,
         });
       }
     }

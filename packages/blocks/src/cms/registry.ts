@@ -18,6 +18,8 @@ type RegistryEntry = () => Promise<SectionModule>;
 export interface SectionOptions {
   /** Custom loading fallback component for this section. */
   loadingFallback?: ComponentType<any>;
+  /** The section has a LoadingFallback this bundle has not loaded yet. */
+  hasLoadingFallback?: boolean;
   /** Custom error fallback component for this section. */
   errorFallback?: ComponentType<{ error: Error }>;
   /**
